@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: Pirate-Island-Escape
+    name: glescape
     runtime: docker
     plan: free
     dockerfilePath: ./Dockerfile
