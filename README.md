@@ -42,7 +42,7 @@ GrandLine-JavaBackend/
 
 ## Technical Overview
 
-The browser renders at 60 FPS and predicts player movement locally for responsive controls. Movement and position updates are sent over a persistent WebSocket. The Java server validates collisions, combat, damage, and progression, advances the game at 30 ticks per second, and pushes state snapshots 15 times per second. Game start and discrete actions use HTTP; the client reconnects and temporarily falls back to HTTP if the WebSocket disconnects.
+The browser renders at 60 FPS and predicts player movement locally for responsive controls. Movement and position updates are sent over a persistent WebSocket.
 
 The server uses Jetty and reads its listening port from the `PORT` environment variable, defaulting to `8080`. The `/health` endpoint provides a basic health check.
 

@@ -1,11 +1,16 @@
 import jakarta.servlet.http.HttpServlet;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
+import jakarta.servlet.http.HttpSession;
+import jakarta.servlet.http.HttpSessionEvent;
+import jakarta.servlet.http.HttpSessionListener;
 import jakarta.websocket.CloseReason;
 import jakarta.websocket.Endpoint;
 import jakarta.websocket.EndpointConfig;
+import jakarta.websocket.HandshakeResponse;
 import jakarta.websocket.MessageHandler;
 import jakarta.websocket.Session;
+import jakarta.websocket.server.HandshakeRequest;
 import jakarta.websocket.server.ServerContainer;
 import jakarta.websocket.server.ServerEndpointConfig;
 import org.eclipse.jetty.server.Server;
@@ -32,24 +37,38 @@ public class GameServer {
     private static final int TICKS_PER_SECOND = 30;
     private static final int SNAPSHOTS_PER_SECOND = 15;
     private static final int MAX_WEBSOCKET_MESSAGE_SIZE = 64 * 1024;
+    private static final String HTTP_SESSION_ID = "game.httpSessionId";
 
     private final int port;
-    private final GameEngine engine;
+    private final Map<String, GameEngine> games = new ConcurrentHashMap<>();
     private final Set<Session> webSocketSessions = ConcurrentHashMap.newKeySet();
     private final Map<Session, AtomicBoolean> pendingSnapshots = new ConcurrentHashMap<>();
+    private final Map<Session, String> webSocketSessionIds = new ConcurrentHashMap<>();
+    private final Map<Session, GameEngine> webSocketGames = new ConcurrentHashMap<>();
     private Server server;
     private ScheduledExecutorService ticker;
     private ScheduledExecutorService snapshotPublisher;
 
-    public GameServer(int port, GameEngine engine) {
+    public GameServer(int port) {
         this.port = port;
-        this.engine = engine;
     }
 
     public void start() throws Exception {
         server = new Server(port);
-        ServletContextHandler context = new ServletContextHandler(ServletContextHandler.NO_SESSIONS);
+        ServletContextHandler context = new ServletContextHandler(ServletContextHandler.SESSIONS);
         context.setContextPath("/");
+        context.addEventListener(new HttpSessionListener() {
+            @Override
+            public void sessionDestroyed(HttpSessionEvent event) {
+                String sessionId = event.getSession().getId();
+                games.remove(sessionId);
+                for (Map.Entry<Session, String> entry : webSocketSessionIds.entrySet()) {
+                    if (sessionId.equals(entry.getValue())) {
+                        removeWebSocketSession(entry.getKey());
+                    }
+                }
+            }
+        });
         context.addServlet(new ServletHolder(new StaticHtmlServlet()), "/");
         context.addServlet(new ServletHolder(new HealthServlet()), "/health");
         context.addServlet(new ServletHolder(new StateServlet()), "/api/state");
@@ -63,6 +82,17 @@ public class GameServer {
                     .create(GameWebSocketEndpoint.class, "/ws")
                     .configurator(new ServerEndpointConfig.Configurator() {
                         @Override
+                        public void modifyHandshake(ServerEndpointConfig config,
+                                                    HandshakeRequest request,
+                                                    HandshakeResponse response) {
+                            config.getUserProperties().remove(HTTP_SESSION_ID);
+                            Object httpSession = request.getHttpSession();
+                            if (httpSession instanceof HttpSession session) {
+                                config.getUserProperties().put(HTTP_SESSION_ID, session.getId());
+                            }
+                        }
+
+                        @Override
                         public <T> T getEndpointInstance(Class<T> endpointClass) {
                             return endpointClass.cast(new GameWebSocketEndpoint(GameServer.this));
                         }
@@ -75,10 +105,14 @@ public class GameServer {
 
         ticker = Executors.newSingleThreadScheduledExecutor();
         ticker.scheduleAtFixedRate(() -> {
-            try {
-                engine.tick(1.0 / TICKS_PER_SECOND);
-            } catch (Exception ex) {
-                ex.printStackTrace();
+            for (GameEngine game : games.values()) {
+                try {
+                    synchronized (game) {
+                        game.tick(1.0 / TICKS_PER_SECOND);
+                    }
+                } catch (Exception ex) {
+                    ex.printStackTrace();
+                }
             }
         }, 0, TimeUnit.SECONDS.toNanos(1) / TICKS_PER_SECOND, TimeUnit.NANOSECONDS);
 
@@ -89,8 +123,13 @@ public class GameServer {
 
     private void publishSnapshots() {
         if (webSocketSessions.isEmpty()) return;
-        String snapshot = engine.toJsonSnapshot();
         for (Session session : webSocketSessions) {
+            GameEngine game = webSocketGames.get(session);
+            if (game == null) continue;
+            String snapshot;
+            synchronized (game) {
+                snapshot = game.toJsonSnapshot();
+            }
             sendSnapshot(session, snapshot);
         }
     }
@@ -109,15 +148,29 @@ public class GameServer {
         }
     }
 
-    private void addWebSocketSession(Session session) {
+    private boolean addWebSocketSession(Session session, String sessionId) {
+        if (sessionId == null) {
+            removeWebSocketSession(session);
+            return false;
+        }
+        GameEngine game = games.computeIfAbsent(sessionId, id -> new GameEngine());
         webSocketSessions.add(session);
         pendingSnapshots.put(session, new AtomicBoolean());
-        sendSnapshot(session, engine.toJsonSnapshot());
+        webSocketSessionIds.put(session, sessionId);
+        webSocketGames.put(session, game);
+        String snapshot;
+        synchronized (game) {
+            snapshot = game.toJsonSnapshot();
+        }
+        sendSnapshot(session, snapshot);
+        return true;
     }
 
     private void removeWebSocketSession(Session session) {
         webSocketSessions.remove(session);
         pendingSnapshots.remove(session);
+        webSocketSessionIds.remove(session);
+        webSocketGames.remove(session);
         if (session.isOpen()) {
             try {
                 session.close();
@@ -129,7 +182,9 @@ public class GameServer {
 
     private void handleWebSocketInput(Session session, String body) {
         try {
-            applyInput(body);
+            GameEngine game = webSocketGames.get(session);
+            if (game == null) throw new IllegalArgumentException("Unknown game session");
+            applyInput(game, body);
         } catch (IllegalArgumentException | ArithmeticException ex) {
             session.getAsyncRemote().sendText(
                     "{\"type\":\"error\",\"message\":\"Invalid movement update\"}",
@@ -139,7 +194,7 @@ public class GameServer {
         }
     }
 
-    private void applyInput(String body) {
+    private void applyInput(GameEngine game, String body) {
         boolean up = extractJsonBoolean(body, "up");
         boolean down = extractJsonBoolean(body, "down");
         boolean left = extractJsonBoolean(body, "left");
@@ -159,8 +214,16 @@ public class GameServer {
         }
         Map<Long, double[]> projectilePositions = parsePositionUpdates(
                 extractJsonString(body, "projectilePositions", ""));
-        engine.updateInputState(up, down, left, right, firing, aimAngle);
-        engine.updateClientMovement(playerX, playerY, enemyPositions, projectilePositions);
+        synchronized (game) {
+            game.updateInputState(up, down, left, right, firing, aimAngle);
+            game.updateClientMovement(playerX, playerY, enemyPositions, projectilePositions);
+        }
+    }
+
+    private GameEngine getGame(HttpServletRequest request) {
+        HttpSession session = request.getSession();
+        session.setMaxInactiveInterval(24 * 60 * 60);
+        return games.computeIfAbsent(session.getId(), id -> new GameEngine());
     }
 
     private abstract class JsonServlet extends HttpServlet {
@@ -202,6 +265,10 @@ public class GameServer {
         @Override
         protected void doGet(HttpServletRequest request, HttpServletResponse response)
                 throws IOException {
+            if ("/".equals(request.getRequestURI())) {
+                HttpSession session = request.getSession();
+                session.setMaxInactiveInterval(24 * 60 * 60);
+            }
             File file;
             if ("/Screenshot_2026-11-25_at_6.07.46_PM-removebg-preview.png"
                     .equals(request.getRequestURI())) {
@@ -233,7 +300,12 @@ public class GameServer {
         @Override
         protected void doGet(HttpServletRequest request, HttpServletResponse response)
                 throws IOException {
-            sendJson(response, HttpServletResponse.SC_OK, engine.toJsonSnapshot());
+            GameEngine game = getGame(request);
+            String snapshot;
+            synchronized (game) {
+                snapshot = game.toJsonSnapshot();
+            }
+            sendJson(response, HttpServletResponse.SC_OK, snapshot);
         }
     }
 
@@ -244,8 +316,13 @@ public class GameServer {
             String body = readBody(request);
             String difficulty = extractJsonString(body, "difficulty", "Normal");
             String callsign = extractJsonString(body, "callsign", "Monkey D. Luffy");
-            engine.resetGame(difficulty, callsign);
-            sendJson(response, HttpServletResponse.SC_OK, engine.toJsonSnapshot());
+            GameEngine game = getGame(request);
+            String snapshot;
+            synchronized (game) {
+                game.resetGame(difficulty, callsign);
+                snapshot = game.toJsonSnapshot();
+            }
+            sendJson(response, HttpServletResponse.SC_OK, snapshot);
         }
     }
 
@@ -254,7 +331,7 @@ public class GameServer {
         protected void doPost(HttpServletRequest request, HttpServletResponse response)
                 throws IOException {
             try {
-                applyInput(readBody(request));
+                applyInput(getGame(request), readBody(request));
                 sendJson(response, HttpServletResponse.SC_OK, "{\"ok\":true}");
             } catch (IllegalArgumentException | ArithmeticException ex) {
                 sendJson(response, HttpServletResponse.SC_BAD_REQUEST,
@@ -271,7 +348,11 @@ public class GameServer {
             String action = extractJsonString(body, "action", "");
             int param = (int) Math.round(extractJsonDouble(body, "param", 0.0));
             double aimAngle = extractJsonDouble(body, "aimAngle", Double.NaN);
-            String result = engine.executePlayerAction(action, param, aimAngle);
+            GameEngine game = getGame(request);
+            String result;
+            synchronized (game) {
+                result = game.executePlayerAction(action, param, aimAngle);
+            }
             sendJson(response, HttpServletResponse.SC_OK, "{\"result\":\"" + result + "\"}");
         }
     }
@@ -285,7 +366,9 @@ public class GameServer {
 
         @Override
         public void onOpen(Session session, EndpointConfig config) {
-            gameServer.addWebSocketSession(session);
+            Object sessionId = config.getUserProperties().get(HTTP_SESSION_ID);
+            if (!gameServer.addWebSocketSession(session,
+                    sessionId instanceof String id ? id : null)) return;
             session.addMessageHandler(String.class,
                     (MessageHandler.Whole<String>) message ->
                             gameServer.handleWebSocketInput(session, message));
@@ -295,6 +378,8 @@ public class GameServer {
         public void onClose(Session session, CloseReason closeReason) {
             gameServer.webSocketSessions.remove(session);
             gameServer.pendingSnapshots.remove(session);
+            gameServer.webSocketSessionIds.remove(session);
+            gameServer.webSocketGames.remove(session);
         }
 
         @Override

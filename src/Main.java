@@ -7,8 +7,7 @@ public class Main {
             BoundaryTestSuite.runAllTests();
 
             int port = Integer.parseInt(System.getenv().getOrDefault("PORT", "8080"));
-            GameEngine engine = new GameEngine();
-            GameServer server = new GameServer(port, engine);
+            GameServer server = new GameServer(port);
             server.start();
 
             String url = "http://localhost:" + port;
