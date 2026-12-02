@@ -727,6 +727,7 @@
     </div>
   </div>
 
+  <script src="/game-engine.js"></script>
   <script>
     (function () {
       'use strict';
@@ -817,7 +818,8 @@
       resizeCanvas();
 
       let selectedDiffIdx = 1;
-      let serverSnap = null;
+      let gameState = null;
+      let localGame = null;
       const playerSprite = new Image();
       playerSprite.src = '/Screenshot_2026-11-25_at_6.07.46_PM-removebg-preview.png';
       playerSprite.onerror = () => console.error('Unable to load the player sprite image.');
@@ -829,20 +831,10 @@
       const floatingTexts = [];
       let latestEventId = 0;
       let bossReturnToastUntil = 0;
-      let pollingState = false;
-      let sendingInput = false;
-      let gameSocket = null;
-      let socketRetryMs = 500;
-      let socketReconnectTimer = null;
-      let sessionRevision = 0;
       let startingGame = false;
       let clientPlayer = null;
-      let clientDashSeconds = 0;
-      let clientDashCooldown = 0;
-      let awaitingDashResult = false;
-      let clientDashX = 0;
-      let clientDashY = 0;
       let lastFrameMs = 0;
+      let hudSyncTimer = 0;
       let enemyVisuals = new Map();
       let projectileVisuals = new Map();
       let audioContext = null;
@@ -852,253 +844,51 @@
       let audioEnabled = true;
       let musicGain = null;
 
-      async function pollJavaState() {
-        if (pollingState || startingGame) return;
-        const requestRevision = sessionRevision;
-        pollingState = true;
-        try {
-          const res = await fetch('/api/state');
-          if (!res.ok) throw new Error('HTTP ' + res.status);
-          const data = await res.json();
-          applyJavaState(data, requestRevision);
-        } catch (err) {
-          document.getElementById('serverWarningBanner').classList.remove('hidden');
-        } finally {
-          pollingState = false;
-        }
-      }
-
-      function applyJavaState(data, requestRevision = sessionRevision) {
-        if (requestRevision !== sessionRevision || startingGame) return;
-        document.getElementById('serverWarningBanner').classList.add('hidden');
-        reconcileClientVisuals(data, serverSnap);
-        serverSnap = data;
-        ingestServerEvents(data.events || []);
-        syncHudFromJava(data);
-      }
-
-      function connectGameSocket() {
-        if (gameSocket && (gameSocket.readyState === WebSocket.OPEN
-            || gameSocket.readyState === WebSocket.CONNECTING)) return;
-        const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-        const socket = new WebSocket(`${protocol}//${window.location.host}/ws`);
-        gameSocket = socket;
-        socket.onopen = () => {
-          if (gameSocket !== socket) return;
-          socketRetryMs = 500;
-          document.getElementById('serverWarningBanner').classList.add('hidden');
-        };
-        socket.onmessage = event => {
-          if (gameSocket !== socket) return;
-          try {
-            const data = JSON.parse(event.data);
-            if (data.type !== 'error') applyJavaState(data);
-          } catch (error) {
-            console.error('Unable to read game state from server:', error);
-          }
-        };
-        socket.onerror = () => socket.close();
-        socket.onclose = () => {
-          if (gameSocket !== socket) return;
-          gameSocket = null;
-          clearTimeout(socketReconnectTimer);
-          socketReconnectTimer = setTimeout(connectGameSocket, socketRetryMs);
-          socketRetryMs = Math.min(socketRetryMs * 1.5, 5000);
-        };
-      }
-
-      function reconcileClientVisuals(data, previous) {
-        const p = data.player;
-        const equippedWeapon = p.weapons[p.equippedIndex];
-        const previousWeapon = previous && previous.player.weapons[previous.player.equippedIndex];
-        if (previousWeapon && equippedWeapon
-            && previous.player.equippedIndex === p.equippedIndex
-            && !previousWeapon.reloading && equippedWeapon.ammo < previousWeapon.ammo) {
-          for (let shot = 0; shot < Math.min(3, previousWeapon.ammo - equippedWeapon.ammo); shot++) {
-            playSound('fire');
-          }
-        }
-        if (!clientPlayer || !previous || data.realm !== previous.realm || previous.mode !== 'PLAYING') {
-          clientPlayer = { x: p.x, y: p.y, walkBob: p.walkBob };
-          clientDashSeconds = 0;
-          clientDashCooldown = 0;
-          awaitingDashResult = false;
-        } else {
-          const error = Math.hypot(p.x - clientPlayer.x, p.y - clientPlayer.y);
-          if (error > 220) {
-            clientPlayer.x = p.x;
-            clientPlayer.y = p.y;
-          }
-          if (!keys['KeyW'] && !keys['KeyA'] && !keys['KeyS'] && !keys['KeyD']
-              && !keys['ArrowUp'] && !keys['ArrowLeft'] && !keys['ArrowDown'] && !keys['ArrowRight']) {
-            clientPlayer.walkBob = p.walkBob;
-          }
-        }
-
-        const activeEnemies = new Map();
-        for (const enemy of (data.enemies || [])) activeEnemies.set(enemy.id, enemy);
-        for (const id of enemyVisuals.keys()) {
-          if (!activeEnemies.has(id)) enemyVisuals.delete(id);
-        }
-        for (const enemy of activeEnemies.values()) {
-          const visual = enemyVisuals.get(enemy.id);
-          if (!visual || !previous || data.realm !== previous.realm
-              || Math.hypot(enemy.x - visual.x, enemy.y - visual.y) > 180) {
-            enemyVisuals.set(enemy.id, { x: enemy.x, y: enemy.y });
-          }
-        }
-
-        const activeProjectiles = new Map();
-        for (const projectile of (data.projectiles || [])) activeProjectiles.set(projectile.id, projectile);
-        for (const id of projectileVisuals.keys()) {
-          if (!activeProjectiles.has(id)) projectileVisuals.delete(id);
-        }
-        for (const projectile of activeProjectiles.values()) {
-          const visual = projectileVisuals.get(projectile.id);
-          if (!visual) {
-            projectileVisuals.set(projectile.id, { x: projectile.x, y: projectile.y });
-          }
-        }
-      }
-
-      function serializePositions(positions) {
-        return Array.from(positions, ([id, position]) =>
-          `${id},${position.x.toFixed(1)},${position.y.toFixed(1)}`
-        ).join(';');
+      function setGameState(data) {
+        gameState = data;
+        localGame = new BrowserGameEngine(data);
+        clientPlayer = data.player;
+        enemyVisuals = new Map(data.enemies.map(enemy => [enemy.id, enemy]));
+        projectileVisuals = new Map(data.projectiles.map(projectile => [projectile.id, projectile]));
+        latestEventId = 0;
+        ingestGameEvents(data.events || []);
+        syncHud(data);
       }
 
       function getRenderedPlayer() {
-        if (!serverSnap || !clientPlayer) return serverSnap && serverSnap.player;
-        const p = serverSnap.player;
-        return {
-          ...p,
-          x: clientPlayer.x,
-          y: clientPlayer.y,
-          walkBob: clientPlayer.walkBob,
-          aimAngle: Math.atan2((mouse.y + camY) - clientPlayer.y, (mouse.x + camX) - clientPlayer.x)
-        };
-      }
-
-      function resolveVisualPosition(x, y, radius, world) {
-        const resolveRect = (cx, cy, r, rx, ry, rw, rh) => {
-          const closestX = Math.max(rx, Math.min(cx, rx + rw));
-          const closestY = Math.max(ry, Math.min(cy, ry + rh));
-          const dx = cx - closestX;
-          const dy = cy - closestY;
-          const distanceSquared = dx * dx + dy * dy;
-          if (distanceSquared < r * r) {
-            const distance = Math.sqrt(distanceSquared);
-            if (distance > 0.0001) {
-              const overlap = r - distance;
-              cx += dx / distance * overlap;
-              cy += dy / distance * overlap;
-            } else {
-              const left = cx - rx;
-              const right = rx + rw - cx;
-              const top = cy - ry;
-              const bottom = ry + rh - cy;
-              const nearest = Math.min(left, right, top, bottom);
-              if (nearest === left) cx = rx - r;
-              else if (nearest === right) cx = rx + rw + r;
-              else if (nearest === top) cy = ry - r;
-              else cy = ry + rh + r;
-            }
-          }
-          return { x: cx, y: cy };
-        };
-        for (const wall of (world.walls || [])) {
-          const pos = resolveRect(x, y, radius, wall.x, wall.y, wall.w, wall.h);
-          x = pos.x;
-          y = pos.y;
-        }
-        for (const gate of (world.gates || [])) {
-          if (gate.opened) continue;
-          const pos = resolveRect(x, y, radius, gate.x, gate.y, gate.w, gate.h);
-          x = pos.x;
-          y = pos.y;
-        }
-        return { x, y };
+        if (!gameState || !clientPlayer) return gameState && gameState.player;
+        clientPlayer.aimAngle = Math.atan2(
+          (mouse.y + camY) - clientPlayer.y,
+          (mouse.x + camX) - clientPlayer.x
+        );
+        return clientPlayer;
       }
 
       function updateClientSimulation(dt) {
-        if (!serverSnap || serverSnap.mode !== 'PLAYING' || !clientPlayer || activeModal) return;
-        clientDashCooldown = Math.max(0, clientDashCooldown - dt);
-        let vx = (keys['KeyD'] || keys['ArrowRight'] ? 1 : 0)
-          - (keys['KeyA'] || keys['ArrowLeft'] ? 1 : 0);
-        let vy = (keys['KeyS'] || keys['ArrowDown'] ? 1 : 0)
-          - (keys['KeyW'] || keys['ArrowUp'] ? 1 : 0);
-        const moving = vx !== 0 || vy !== 0;
-        if (clientDashSeconds > 0) {
-          const step = Math.min(dt, clientDashSeconds);
-          const next = resolveVisualPosition(
-            clientPlayer.x + clientDashX * 720 * step,
-            clientPlayer.y + clientDashY * 720 * step,
-            serverSnap.player.radius,
-            serverSnap
-          );
-          clientPlayer.x = next.x;
-          clientPlayer.y = next.y;
-          clientDashSeconds -= step;
-        } else if (moving) {
-          const length = Math.hypot(vx, vy);
-          vx /= length;
-          vy /= length;
-          const next = resolveVisualPosition(
-            clientPlayer.x + vx * 268 * dt,
-            clientPlayer.y + vy * 268 * dt,
-            serverSnap.player.radius,
-            serverSnap
-          );
-          clientPlayer.x = next.x;
-          clientPlayer.y = next.y;
-          clientPlayer.walkBob += dt * 14;
-        } else {
-          clientPlayer.walkBob = 0;
+        if (!gameState || !localGame) return;
+        const player = getRenderedPlayer();
+        const input = {
+          up: !activeModal && !!(keys['KeyW'] || keys['ArrowUp']),
+          down: !activeModal && !!(keys['KeyS'] || keys['ArrowDown']),
+          left: !activeModal && !!(keys['KeyA'] || keys['ArrowLeft']),
+          right: !activeModal && !!(keys['KeyD'] || keys['ArrowRight']),
+          firing: !activeModal && mouse.down,
+          aimAngle: player.aimAngle
+        };
+        const oldAmmo = gameState.player.weapons[gameState.player.equippedIndex].ammo;
+        localGame.setInput(input);
+        localGame.tick(dt);
+        clientPlayer = gameState.player;
+        enemyVisuals = new Map(gameState.enemies.map(enemy => [enemy.id, enemy]));
+        projectileVisuals = new Map(gameState.projectiles.map(projectile => [projectile.id, projectile]));
+        const currentWeapon = gameState.player.weapons[gameState.player.equippedIndex];
+        if (currentWeapon.ammo < oldAmmo) playSound('fire');
+        ingestGameEvents(gameState.events || []);
+        hudSyncTimer += dt;
+        if (hudSyncTimer >= 0.1) {
+          hudSyncTimer = 0;
+          syncHud(gameState);
         }
-
-        const inSafeHarbor = clientPlayer.x >= 310 && clientPlayer.x <= 790
-          && clientPlayer.y >= 1000 && clientPlayer.y <= 1600;
-        if (!inSafeHarbor) {
-          for (const enemy of (serverSnap.enemies || [])) {
-            if (enemy.hp <= 0) continue;
-            const isCurrentRealm = serverSnap.realm === 'GOLD_KEY'
-              ? enemy.type === 'gold_guardian'
-              : serverSnap.realm === 'IMU'
-                ? enemy.boss
-                : !enemy.boss && enemy.type !== 'gold_guardian';
-            if (!isCurrentRealm) continue;
-            const visual = enemyVisuals.get(enemy.id);
-            if (!visual) continue;
-            const dx = clientPlayer.x - visual.x;
-            const dy = clientPlayer.y - visual.y;
-            const distance = Math.hypot(dx, dy);
-            const aggroRange = enemy.boss ? 920 : 480;
-            const preferredDistance = enemy.boss ? 240 : enemy.attackRange * 0.68;
-            if (distance < aggroRange && distance > 0.001) {
-              let moveX = 0;
-              let moveY = 0;
-              if (distance > preferredDistance) {
-                moveX = dx / distance * enemy.speed * dt;
-                moveY = dy / distance * enemy.speed * dt;
-              } else if (enemy.boss) {
-                moveX = Math.cos(serverSnap.elapsedTime * 1.6) * enemy.speed * 0.7 * dt;
-              }
-              const next = resolveVisualPosition(
-                visual.x + moveX, visual.y + moveY, enemy.radius, serverSnap
-              );
-              visual.x = next.x;
-              visual.y = next.y;
-            }
-          }
-        }
-
-        for (const projectile of (serverSnap.projectiles || [])) {
-          const visual = projectileVisuals.get(projectile.id);
-          if (!visual) continue;
-          visual.x += projectile.vx * dt;
-          visual.y += projectile.vy * dt;
-        }
-
       }
 
       function ensureAudio() {
@@ -1165,8 +955,8 @@
       }
 
       function startMusic() {
-        if (!audioEnabled || !audioContext || musicTimer || !serverSnap
-            || serverSnap.mode !== 'PLAYING'
+        if (!audioEnabled || !audioContext || musicTimer || !gameState
+            || gameState.mode !== 'PLAYING'
             || !document.getElementById('startScreen').classList.contains('hidden')) return;
         const melody = [293.66, 349.23, 392, 440, 392, 349.23, 293.66, 261.63,
           293.66, 392, 440, 523.25, 493.88, 440, 392, 349.23];
@@ -1237,80 +1027,33 @@
         button.setAttribute('aria-pressed', String(audioEnabled));
       }
 
-      async function sendInputToJava() {
-        if (sendingInput || !serverSnap || serverSnap.mode !== 'PLAYING' || activeModal) return;
-        sendingInput = true;
-        const p = getRenderedPlayer();
-        const aimAngle = Math.atan2((mouse.y + camY) - p.y, (mouse.x + camX) - p.x);
-        const payload = {
+      function executeGameAction(action, param = 0, aimAngle = null) {
+        if (!localGame) return { result: 'NOT_PLAYING' };
+        const player = getRenderedPlayer();
+        localGame.setInput({
           up: !!(keys['KeyW'] || keys['ArrowUp']),
           down: !!(keys['KeyS'] || keys['ArrowDown']),
           left: !!(keys['KeyA'] || keys['ArrowLeft']),
           right: !!(keys['KeyD'] || keys['ArrowRight']),
-          firing: !!mouse.down,
-          aimAngle: Number(aimAngle.toFixed(3)),
-          playerX: Number(p.x.toFixed(1)),
-          playerY: Number(p.y.toFixed(1)),
-          enemyPositions: serializePositions(enemyVisuals),
-          projectilePositions: serializePositions(projectileVisuals)
-        };
-        try {
-          if (gameSocket && gameSocket.readyState === WebSocket.OPEN) {
-            gameSocket.send(JSON.stringify(payload));
-          } else {
-            const response = await fetch('/api/input', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(payload)
-            });
-            if (!response.ok) throw new Error('HTTP ' + response.status);
-          }
-        } catch (e) {
-          document.getElementById('serverWarningBanner').classList.remove('hidden');
+          firing: mouse.down,
+          aimAngle: Number.isFinite(aimAngle) ? aimAngle : player.aimAngle
+        });
+        const result = localGame.action(action, param, aimAngle);
+        if (action === 'FIRE' && result === 'FIRED') playSound('fire');
+        if (action === 'DASH' && result === 'DASHED') playSound('dash');
+        if (action === 'RELOAD' && result === 'RELOADING') playSound('reload');
+        if (action === 'INTERACT'
+            && ['PORTAL_TRAVELLED', 'CHEST_OPENED', 'GATE_UNLOCKED', 'SECRET_CLAIMED', 'VICTORY']
+              .includes(result)) {
+          playSound('interact');
         }
-        finally {
-          sendingInput = false;
-        }
+        if (action === 'RETURN_TO_BASE' && result === 'RETURNED_TO_BASE') playSound('interact');
+        ingestGameEvents(gameState.events || []);
+        syncHud(gameState);
+        return { result };
       }
 
-      async function sendActionToJava(action, param = 0, aimAngle = null) {
-        try {
-          const payload = { action, param };
-          if (Number.isFinite(aimAngle)) payload.aimAngle = aimAngle;
-          const res = await fetch('/api/action', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload)
-          });
-          const result = await res.json();
-          if (action === 'DASH') {
-            if (result.result === 'DASHED') {
-              playSound('dash');
-            } else if (awaitingDashResult) {
-              clientDashSeconds = 0;
-              clientDashCooldown = 0;
-              awaitingDashResult = false;
-              if (clientPlayer && serverSnap && serverSnap.player) {
-                clientPlayer.x = serverSnap.player.x;
-                clientPlayer.y = serverSnap.player.y;
-              }
-            }
-            if (result.result === 'DASHED') awaitingDashResult = false;
-          }
-          if (action === 'RELOAD' && result.result === 'RELOADING') playSound('reload');
-          if (action === 'INTERACT'
-              && ['PORTAL_TRAVELLED', 'CHEST_OPENED', 'GATE_UNLOCKED', 'SECRET_CLAIMED', 'VICTORY']
-                .includes(result.result)) {
-            playSound('interact');
-          }
-          if (action === 'RETURN_TO_BASE' && result.result === 'RETURNED_TO_BASE') playSound('interact');
-          return result;
-        } catch (e) {
-          return null;
-        }
-      }
-
-      function ingestServerEvents(events) {
+      function ingestGameEvents(events) {
         for (const ev of events) {
           if (ev.id > latestEventId) {
             latestEventId = ev.id;
@@ -1341,7 +1084,7 @@
         return `${String(mins).padStart(2, '0')}:${rem.toFixed(1).padStart(4, '0')}`;
       }
 
-      function syncHudFromJava(data) {
+      function syncHud(data) {
         const p = data.player;
         document.getElementById('hudHpText').textContent = `${p.hp} / ${p.maxHp}`;
         document.getElementById('hudHpBar').style.width = `${Math.min(100, (p.hp / p.maxHp) * 100)}%`;
@@ -1469,17 +1212,17 @@
               ${!w.unlocked ? (w.cost < 0 ? 'Secret Vault' : `● ${w.cost} Armory`) : w.reloading ? 'Reloading...' : `${w.ammo} / ${w.clipSize} ammo`}
             </div>
           `;
-          btn.onclick = () => sendActionToJava('SELECT_SLOT', idx);
+          btn.onclick = () => executeGameAction('SELECT_SLOT', idx);
           hotbar.appendChild(btn);
         });
       }
 
       function openArmory() {
-        if (!serverSnap) return;
+        if (!gameState) return;
         activeModal = 'ARMORY';
         const m = document.getElementById('armoryModal');
         m.classList.remove('hidden'); m.classList.add('flex');
-        const p = serverSnap.player;
+        const p = gameState.player;
         document.getElementById('armoryBerriesDisplay').textContent = p.berries;
         const grid = document.getElementById('armoryItemsGrid');
         grid.innerHTML = '';
@@ -1514,19 +1257,18 @@
         });
         grid.querySelectorAll('button[data-idx]').forEach(b => {
           b.onclick = async () => {
-            await sendActionToJava('BUY_WEAPON', Number(b.dataset.idx));
-            await pollJavaState();
+            await executeGameAction('BUY_WEAPON', Number(b.dataset.idx));
             openArmory();
           };
         });
       }
 
       function openForge() {
-        if (!serverSnap) return;
+        if (!gameState) return;
         activeModal = 'FORGE';
         const m = document.getElementById('forgeModal');
         m.classList.remove('hidden'); m.classList.add('flex');
-        const p = serverSnap.player;
+        const p = gameState.player;
         document.getElementById('forgeBerriesDisplay').textContent = p.berries;
         const grid = document.getElementById('forgeItemsGrid');
         grid.innerHTML = '';
@@ -1555,8 +1297,7 @@
         });
         grid.querySelectorAll('button[data-idx]').forEach(b => {
           b.onclick = async () => {
-            await sendActionToJava('UPGRADE_WEAPON', Number(b.dataset.idx));
-            await pollJavaState();
+            await executeGameAction('UPGRADE_WEAPON', Number(b.dataset.idx));
             openForge();
           };
         });
@@ -1575,20 +1316,19 @@
         document.getElementById('instructionsModal').classList.add('hidden');
         document.getElementById('instructionsModal').classList.remove('flex');
         activeModal = null;
-        sendActionToJava('RESUME');
+        executeGameAction('RESUME');
       }
 
       function openInstructions() {
-        if (!serverSnap || serverSnap.mode !== 'PLAYING' || activeModal) return;
+        if (!gameState || gameState.mode !== 'PLAYING' || activeModal) return;
         activeModal = 'INSTRUCTIONS';
         const modal = document.getElementById('instructionsModal');
         modal.classList.remove('hidden');
         modal.classList.add('flex');
-        sendActionToJava('PAUSE');
+        executeGameAction('PAUSE');
       }
 
       function returnToHome() {
-        sessionRevision++;
         stopMusic();
         if (audioContext && audioContext.state === 'running') audioContext.suspend();
         closeModals();
@@ -1598,7 +1338,8 @@
         document.getElementById('endModal').classList.remove('flex');
         document.getElementById('hudLayer').classList.add('hidden');
         document.getElementById('startScreen').classList.remove('hidden');
-        serverSnap = null;
+        gameState = null;
+        localGame = null;
         endShown = false;
         latestEventId = 0;
         camX = 0;
@@ -1609,7 +1350,7 @@
 
       function render(nowSec) {
         ctx.clearRect(0, 0, viewportW, viewportH);
-        if (!serverSnap) return;
+        if (!gameState) return;
 
         const p = getRenderedPlayer();
         camX += (p.x - viewportW / 2 - camX) * 0.22;
@@ -1618,7 +1359,7 @@
         ctx.save();
         ctx.translate(-camX, -camY);
 
-        drawTerrain(p, serverSnap.realm, nowSec);
+        drawTerrain(p, gameState.realm, nowSec);
         drawPortals(nowSec);
         drawStations(nowSec);
         drawWallsAndGates();
@@ -1777,7 +1518,7 @@
       }
 
       function drawPortals(nowSec) {
-        for (const portal of (serverSnap.portals || [])) {
+        for (const portal of (gameState.portals || [])) {
           const pulse = 1 + Math.sin(nowSec * 4) * 0.1;
           const color = portal.id.startsWith('gold') ? '#facc15' : '#f43f5e';
           ctx.save();
@@ -1946,7 +1687,7 @@
       }
 
       function drawWallsAndGates() {
-        for (const w of (serverSnap.walls || [])) {
+        for (const w of (gameState.walls || [])) {
           if (w.type === 'tree') continue;
           const palette = WALL_PALETTES[w.type] || WALL_PALETTES.rock;
           ctx.fillStyle = 'rgba(21, 28, 27, .38)';
@@ -2004,7 +1745,7 @@
           }
         }
 
-        for (const g of (serverSnap.gates || [])) {
+        for (const g of (gameState.gates || [])) {
           if (g.opened) continue;
           ctx.save();
           ctx.shadowColor = g.color;
@@ -2029,7 +1770,7 @@
       }
 
       function drawChests(nowSec) {
-        for (const c of (serverSnap.chests || [])) {
+        for (const c of (gameState.chests || [])) {
           if (c.opened) continue;
           const rar = RARITIES[c.rarityIndex] || RARITIES[0];
           const bob = Math.sin(nowSec * 3.5 + c.bob) * 3;
@@ -2045,7 +1786,7 @@
       }
 
       function drawLootDrops(nowSec) {
-        for (const drop of (serverSnap.lootDrops || [])) {
+        for (const drop of (gameState.lootDrops || [])) {
           const bob = Math.sin(nowSec * 3.5 + drop.bob) * 3;
           const berry = drop.type === 'BERRY';
           const goldKey = drop.type === 'GOLD_KEY';
@@ -2094,7 +1835,7 @@
       }
 
       function drawEnemies() {
-        for (const en of (serverSnap.enemies || [])) {
+        for (const en of (gameState.enemies || [])) {
           if (en.hp <= 0) continue;
           const visual = enemyVisuals.get(en.id) || en;
 
@@ -2315,12 +2056,12 @@
       }
 
       function drawProjectilesAndLasers() {
-        for (const pr of (serverSnap.projectiles || [])) {
+        for (const pr of (gameState.projectiles || [])) {
           const visual = projectileVisuals.get(pr.id) || pr;
           ctx.fillStyle = pr.color;
           ctx.beginPath(); ctx.arc(visual.x, visual.y, pr.radius, 0, Math.PI * 2); ctx.fill();
         }
-        for (const lz of (serverSnap.lasers || [])) {
+        for (const lz of (gameState.lasers || [])) {
           if (lz.warning) {
             ctx.save(); ctx.strokeStyle = 'rgba(244, 63, 94, 0.75)'; ctx.lineWidth = 4; ctx.setLineDash([12, 10]);
             ctx.beginPath(); ctx.moveTo(lz.x1, lz.y1); ctx.lineTo(lz.x2, lz.y2); ctx.stroke(); ctx.restore();
@@ -2334,8 +2075,8 @@
       }
 
       function drawPalmTrees(nowSeconds) {
-        if (serverSnap.realm !== 'MAIN') return;
-        for (const tree of (serverSnap.walls || []).filter(wall => wall.type === 'tree')) {
+        if (gameState.realm !== 'MAIN') return;
+        for (const tree of (gameState.walls || []).filter(wall => wall.type === 'tree')) {
           const px = tree.x + tree.w / 2;
           const groundY = tree.y + tree.h;
           const sway = Math.sin(nowSeconds * 1.3 + px) * 0.035;
@@ -2423,49 +2164,32 @@
         if (e.repeat && (e.code === 'Space' || e.code === 'ShiftLeft' || e.code === 'ShiftRight')) return;
         if (e.code === 'Escape' && activeModal === 'INSTRUCTIONS') { closeInstructions(); return; }
         if (e.code === 'Escape' && activeModal) { closeModals(); return; }
-        if (e.code === 'KeyP' && serverSnap
-            && (serverSnap.mode === 'PLAYING' || serverSnap.mode === 'PAUSED')
+        if (e.code === 'KeyP' && gameState
+            && (gameState.mode === 'PLAYING' || gameState.mode === 'PAUSED')
             && (!activeModal || activeModal === 'PAUSE')) {
-          sendActionToJava('PAUSE');
+          executeGameAction('PAUSE');
           return;
         }
-        if (e.code === 'KeyI' && serverSnap && serverSnap.mode === 'PLAYING' && !activeModal) {
+        if (e.code === 'KeyI' && gameState && gameState.mode === 'PLAYING' && !activeModal) {
           openInstructions();
           return;
         }
-        if (!serverSnap || serverSnap.mode !== 'PLAYING' || activeModal) return;
+        if (!gameState || gameState.mode !== 'PLAYING' || activeModal) return;
 
         if (e.code === 'Space' || e.code === 'ShiftLeft' || e.code === 'ShiftRight') {
           e.preventDefault();
-          if (clientPlayer && clientDashSeconds <= 0 && clientDashCooldown <= 0) {
-            let dx = (keys['KeyD'] || keys['ArrowRight'] ? 1 : 0)
-              - (keys['KeyA'] || keys['ArrowLeft'] ? 1 : 0);
-            let dy = (keys['KeyS'] || keys['ArrowDown'] ? 1 : 0)
-              - (keys['KeyW'] || keys['ArrowUp'] ? 1 : 0);
-            if (dx === 0 && dy === 0) {
-              const p = getRenderedPlayer();
-              dx = Math.cos(p.aimAngle);
-              dy = Math.sin(p.aimAngle);
-            }
-            const length = Math.hypot(dx, dy) || 1;
-            clientDashX = dx / length;
-            clientDashY = dy / length;
-            clientDashSeconds = 0.18;
-            clientDashCooldown = 0.5;
-            awaitingDashResult = true;
-          }
-          sendActionToJava('DASH');
+          executeGameAction('DASH');
         } else if (e.code === 'KeyE') {
           const p = getRenderedPlayer();
           if (Math.hypot(p.x - 440, p.y - 1550) <= 82) { openArmory(); return; }
           if (Math.hypot(p.x - 640, p.y - 1550) <= 82) { openForge(); return; }
-          sendActionToJava('INTERACT');
+          executeGameAction('INTERACT');
         } else if (e.code === 'KeyR') {
-          sendActionToJava('RELOAD');
+          executeGameAction('RELOAD');
         } else if (e.code === 'KeyB') {
-          sendActionToJava('RETURN_TO_BASE');
+          executeGameAction('RETURN_TO_BASE');
         } else if (e.code.startsWith('Digit')) {
-          sendActionToJava('SELECT_SLOT', Number(e.code.replace('Digit', '')) - 1);
+          executeGameAction('SELECT_SLOT', Number(e.code.replace('Digit', '')) - 1);
         }
       });
 
@@ -2474,10 +2198,10 @@
       canvas.addEventListener('mousedown', e => {
         if (e.button === 0) {
           mouse.down = true;
-          if (serverSnap && serverSnap.mode === 'PLAYING' && !activeModal) {
+          if (gameState && gameState.mode === 'PLAYING' && !activeModal) {
             const p = getRenderedPlayer();
             const aimAngle = Math.atan2((mouse.y + camY) - p.y, (mouse.x + camX) - p.x);
-            sendActionToJava('FIRE', 0, aimAngle);
+            executeGameAction('FIRE', 0, aimAngle);
           }
         }
       });
@@ -2488,8 +2212,8 @@
         const diffName = DIFFICULTIES[selectedDiffIdx].name;
         const callsign = document.getElementById('inputCallsign').value;
         startingGame = true;
-        sessionRevision++;
-        serverSnap = null;
+        gameState = null;
+        localGame = null;
         clientPlayer = null;
         enemyVisuals.clear();
         projectileVisuals.clear();
@@ -2504,7 +2228,7 @@
         activeModal = null;
         try {
           ensureAudio();
-          const response = await fetch('/api/start', {
+          const response = await fetch('/api/template', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ difficulty: diffName, callsign })
@@ -2512,13 +2236,13 @@
           if (!response.ok) throw new Error('HTTP ' + response.status);
           const newGame = await response.json();
           if (newGame.mode !== 'PLAYING') {
-            throw new Error('The server did not start a new game');
+            throw new Error('The server did not return an initial game state');
           }
-          serverSnap = newGame;
+          setGameState(newGame);
           document.getElementById('serverWarningBanner').classList.add('hidden');
           document.getElementById('startScreen').classList.add('hidden');
           document.getElementById('hudLayer').classList.remove('hidden');
-          syncHudFromJava(serverSnap);
+          syncHud(gameState);
           ensureAudio();
           startMusic();
         } catch (error) {
@@ -2534,9 +2258,9 @@
 
       document.getElementById('btnOpenInstructions').onclick = openInstructions;
       document.getElementById('btnPauseGame').onclick = () => {
-        if (serverSnap && serverSnap.mode === 'PLAYING') sendActionToJava('PAUSE');
+        if (gameState && gameState.mode === 'PLAYING') executeGameAction('PAUSE');
       };
-      document.getElementById('btnResumeGame').onclick = () => sendActionToJava('RESUME');
+      document.getElementById('btnResumeGame').onclick = () => executeGameAction('RESUME');
       document.getElementById('btnPauseReturnHome').onclick = returnToHome;
       document.getElementById('btnCloseArmory').onclick = closeModals;
       document.getElementById('btnCloseForge').onclick = closeModals;
@@ -2555,11 +2279,6 @@
 
       buildDifficultyUI();
       updateAudioToggle();
-      connectGameSocket();
-      setInterval(() => {
-        if (!gameSocket || gameSocket.readyState !== WebSocket.OPEN) pollJavaState();
-      }, 1000);
-      setInterval(sendInputToJava, 33);
 
       function loop(ts) {
         const dt = lastFrameMs === 0 ? 0 : Math.min((ts - lastFrameMs) / 1000, 0.05);

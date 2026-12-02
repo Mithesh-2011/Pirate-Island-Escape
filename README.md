@@ -10,8 +10,8 @@ A top-down action-adventure game inspired by **One Piece**. Explore a hazardous 
 GrandLine-JavaBackend/
 ├── src/
 │   ├── Main.java               # Runs boundary checks and starts the server
-│   ├── GameServer.java         # Jetty HTTP API and WebSocket state stream
-│   ├── GameEngine.java         # Simulation, world, combat, collisions, and snapshots
+│   ├── GameServer.java         # Serves the frontend and initial game templates
+│   ├── GameEngine.java         # Builds initial world templates and supports gameplay checks
 │   ├── Player.java             # Player stats, movement state, weapons, and upgrades
 │   ├── Weapon.java             # Weapon stats, ammo, reload, and rarity upgrades
 │   ├── PirateEnemy.java        # Pirate enemies, guardians, and IMU
@@ -22,8 +22,10 @@ GrandLine-JavaBackend/
 │   ├── Projectile.java         # Player and enemy projectiles
 │   ├── SkyLaser.java           # IMU's laser attacks
 │   └── BoundaryTestSuite.java  # Gameplay and input-validation tests
-├── pom.xml                     # Maven build and Jetty WebSocket dependencies
+├── pom.xml                     # Maven build and Jetty HTTP dependencies
 ├── web/
+│   ├── game-engine.js          # Per-browser gameplay simulation and state
+│   ├── game-engine.test.cjs    # Browser engine tests
 │   └── index.html              # Canvas game, controls, HUD, audio, and menus
 ├── Dockerfile                  # Container build
 ├── run.bat                     # Windows build and launch script
@@ -42,7 +44,7 @@ GrandLine-JavaBackend/
 
 ## Technical Overview
 
-The browser renders at 60 FPS and predicts player movement locally for responsive controls. Movement and position updates are sent over a persistent WebSocket.
+The browser owns and simulates each game locally, including movement, combat, pickups, and progression. The Java backend serves the frontend, health check, and a one-time initial world template; it does not store or update active game state. Each browser tab therefore has an independent run, and one player's actions cannot affect another player's game.
 
 The server uses Jetty and reads its listening port from the `PORT` environment variable, defaulting to `8080`. The `/health` endpoint provides a basic health check.
 
@@ -65,6 +67,8 @@ java -jar target/game-server.jar
 ```
 
 Once started, open **`http://localhost:8080`** in your browser (it opens automatically on most desktops). To run the gameplay checks after building, use `java -cp target/classes BoundaryTestSuite`.
+
+Run the browser simulation tests with `node --test web/game-engine.test.cjs`.
 
 The game also includes an original synthesized soundtrack and sound effects. Use the **Audio** toggle to mute them.
 

@@ -1307,6 +1307,16 @@ public class GameEngine {
             sb.append("\"icon\":\"").append(w.getIcon()).append("\",");
             sb.append("\"cost\":").append(w.getUnlockCost()).append(",");
             sb.append("\"energyCost\":").append(Weapon.ENERGY_COST_PER_SHOT).append(",");
+            sb.append("\"baseDamage\":").append(w.getBaseDamage()).append(",");
+            sb.append("\"fireInterval\":").append(w.getFireInterval()).append(",");
+            sb.append("\"reloadDuration\":").append(w.getReloadDuration()).append(",");
+            sb.append("\"projectileSpeed\":").append(w.getProjectileSpeed()).append(",");
+            sb.append("\"projectileRadius\":").append(w.getProjectileRadius()).append(",");
+            sb.append("\"projectileLife\":").append(w.getProjectileLife()).append(",");
+            sb.append("\"spreadAngle\":").append(w.getSpreadAngle()).append(",");
+            sb.append("\"pelletCount\":").append(w.getPelletCount()).append(",");
+            sb.append("\"piercing\":").append(w.isPiercing()).append(",");
+            sb.append("\"projectileColor\":\"").append(w.getProjectileColor()).append("\",");
             sb.append("\"unlocked\":").append(w.isUnlocked()).append(",");
             sb.append("\"rarityIndex\":").append(w.getRarityIndex()).append(",");
             sb.append("\"rarityName\":\"").append(w.getRarityName()).append("\",");
@@ -1393,6 +1403,13 @@ public class GameEngine {
               .append(",\"radius\":").append(e.getRadius())
               .append(",\"speed\":").append(String.format(java.util.Locale.US, "%.1f", e.getSpeed()))
               .append(",\"attackRange\":").append(String.format(java.util.Locale.US, "%.1f", e.getAttackRange()))
+              .append(",\"damage\":").append(e.getDamage())
+              .append(",\"fireRate\":").append(String.format(java.util.Locale.US, "%.2f", e.getFireRate()))
+              .append(",\"attackTimer\":").append(String.format(java.util.Locale.US, "%.2f", e.getAttackTimer()))
+              .append(",\"specialTimer\":").append(String.format(java.util.Locale.US, "%.2f", e.getSpecialTimer()))
+              .append(",\"berryDrop\":").append(e.getBerryDrop())
+              .append(",\"goldKeyDrop\":").append(e.getGoldKeyDrop())
+              .append(",\"bossCardCarrier\":").append(e.isBossCardCarrier())
               .append(",\"hp\":").append(e.getHp()).append(",\"maxHp\":").append(e.getMaxHp())
               .append(",\"color\":\"").append(e.getPrimaryColor()).append("\",\"accent\":\"").append(e.getAccentColor())
               .append("\",\"boss\":").append(e.isBoss())

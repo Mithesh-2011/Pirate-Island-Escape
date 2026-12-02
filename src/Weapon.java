@@ -128,6 +128,7 @@ public class Weapon {
     public int getUnlockCost() { return unlockCost; }
     public int getClipSize() { return clipSize; }
     public double getReloadDuration() { return reloadDuration; }
+    public double getFireInterval() { return fireInterval; }
     public int getBaseDamage() { return baseDamage; }
     public double getProjectileSpeed() { return projectileSpeed; }
     public double getProjectileRadius() { return projectileRadius; }
